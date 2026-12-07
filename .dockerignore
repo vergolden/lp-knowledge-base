@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!app/
+!app/server.py
+!app/index.html
+!certs/
+!certs/russian_trusted_root_ca_pem.crt
