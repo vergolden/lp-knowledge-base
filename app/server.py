@@ -118,6 +118,14 @@ def search(question):
         if len(selected)>=16: break
         if (item['document_id'],item['position']) not in keys and any(item['document_id']==r['document_id'] and abs(item['position']-r['position'])==1 for r in selected[:8]):
             selected.append(item); keys.add((item['document_id'],item['position']))
+    # Include labelled fields for matched documents; two matches expose ambiguity.
+    matched_ids={r['document_id'] for r in selected[:8]}
+    for doc_id in matched_ids:
+        for label in ('ситуация:', 'позиция:', 'итог:'):
+            labelled=[dict(r) for r in rows if r['document_id']==doc_id and r['snippet_text'].lower().startswith(label)]
+            for item in labelled[:2]:
+                key=(doc_id,item['position'])
+                if key not in keys: selected.append(item); keys.add(key)
     # Keep snippets of each document together and in their original order.
     order={doc_id:i for i,doc_id in enumerate(dict.fromkeys(r['document_id'] for r in selected))}
     return sorted(selected,key=lambda r:(order[r['document_id']],r['position']))
@@ -156,6 +164,8 @@ def model(question, context):
 def validate(result, context, direct=False):
     if not isinstance(result,dict) or not isinstance(result.get('answer'),str) or result.get('confidence') not in ('high','medium','low') or not isinstance(result.get('needs_review'),bool) or not isinstance(result.get('sources'),list): raise ValueError('Неверная схема ответа модели.')
     sources=[]
+    shared_docs=set()
+    unique_docs=set()
     for s in result['sources']:
         if not isinstance(s,dict) or not isinstance(s.get('quote'),str) or not s['quote'].strip(): raise ValueError('Некорректная цитата.')
         if direct:
@@ -169,10 +179,14 @@ def validate(result, context, direct=False):
                 match=re.search(re.escape(quote),text,re.IGNORECASE)
                 if match: matches.append((row,text[match.start():match.end()]))
             ids={row['document_id'] for row,_ in matches}
-            if len(ids)!=1 or s.get('document_id') not in ids: raise ValueError('Цитата отсутствует в источнике или её принадлежность неоднозначна.')
+            if s.get('document_id') not in ids: raise ValueError('Цитата отсутствует в указанном источнике.')
             originals={quote for row,quote in matches if row['document_id']==s['document_id']}
             if len(originals)!=1: raise ValueError('Цитата неоднозначна внутри документа.')
             sources.append({'document_id':s['document_id'],'quote':originals.pop()})
+            (unique_docs if len(ids)==1 else shared_docs).add(s['document_id'])
+    for doc_id in shared_docs:
+        situations=[r for r in context if r['document_id']==doc_id and r['snippet_text'].lower().startswith('ситуация:')]
+        if doc_id not in unique_docs or len(situations)!=1: raise ValueError('Повторяющаяся цитата: недостаточно подтверждений обстоятельств в указанном документе.')
     if not sources or result['confidence']=='low' or result['needs_review']: raise ValueError('Недостаточно подтверждённых данных или модель запросила проверку.')
     cases=result.get('cases',[])
     if not isinstance(cases,list): raise ValueError('Неверный формат случаев.')
@@ -187,7 +201,7 @@ def validate(result, context, direct=False):
             cs=[source for source in sources if source['document_id']==doc_id and any(isinstance(q,str) and source['quote'].lower()==q.lower() for q in quotes)]
             if len(cs)!=len(quotes) or not isinstance(case.get('situation'),str) or not isinstance(case.get('position'),str) or (case.get('outcome') is not None and not isinstance(case['outcome'],str)): continue
             meta=next(r for r in context if r['document_id']==doc_id)
-            checked.append({k:case.get(k) for k in ('document_id','situation','position','outcome')} | {'sources':cs,'title':meta.get('title',''),'source_type':meta.get('source_type','иной')})
+            checked.append({'document_id':doc_id, 'situation':case['situation'], 'position':case['position'], 'outcome':case.get('outcome'), 'sources':cs,'title':meta.get('title',''),'source_type':meta.get('source_type','иной')})
         for source in sources:
             doc_id=source['document_id']
             if any(c['document_id']==doc_id for c in checked): continue
@@ -202,6 +216,22 @@ def validate(result, context, direct=False):
             extra=[{'document_id':doc_id,'quote':x} for x in (situation,position,outcome) if x and not any(y['quote']==x for y in doc_sources)]
             sources.extend(extra)
             checked.append({'document_id':doc_id, 'situation':situation or 'Обстоятельства уточните в документе.', 'position':position or 'См. цитаты из документа.', 'outcome':outcome, 'sources':doc_sources+extra, 'title':meta.get('title',''), 'source_type':meta.get('source_type','иной')})
+        # A verified quote does not by itself verify the model's individual fields.
+        for case in checked:
+            doc_id=case['document_id']
+            parts=[r['snippet_text'] for r in context if r['document_id']==doc_id]
+            for key,label,fallback in (('situation','Ситуация','Обстоятельства уточните в документе.'), ('position','Позиция','См. цитаты из документа.'), ('outcome','Итог',None)):
+                found=[p for p in parts if p.lower().startswith(label.lower()+':')]
+                if len(found)==1:
+                    value=found[0]
+                    source={'document_id':doc_id,'quote':value}
+                    if source not in case['sources']: case['sources'].append(source)
+                    if source not in sources: sources.append(source)
+                    case[key]=value
+                else:
+                    value=case.get(key)
+                    confirmed=(len(found)==0 and isinstance(value,str) and len(value.strip())>=3 and any(value.strip().lower() in s['quote'].lower() for s in case['sources']))
+                    if not confirmed: case[key]=fallback
         if not checked: raise ValueError('Нет подтверждённых случаев.')
     return {'answer':result['answer'],'sources':sources,'confidence':result['confidence'],'needs_review':False,'cases':checked}
 
@@ -215,7 +245,7 @@ def ask(question):
         try:
             answer=validate(model(question,context),context)
         except ValueError as exc:
-            if str(exc) not in ('Цитата отсутствует в источнике или её принадлежность неоднозначна.', 'Цитата неоднозначна внутри документа.'): raise
+            if str(exc) not in ('Цитата отсутствует в указанном источнике.', 'Цитата неоднозначна внутри документа.', 'Повторяющаяся цитата: недостаточно подтверждений обстоятельств в указанном документе.'): raise
             # One additional attempt; the same strict validation still applies.
             answer=validate(model(question,context),context)
     except (ValueError,RuntimeError) as exc: answer=safe(str(exc))

@@ -61,6 +61,19 @@ class CoreTests(unittest.TestCase):
         context=[{'document_id':'1','snippet_text':'Одинаковая цитата'},{'document_id':'2','snippet_text':'Одинаковая цитата'}]
         data={'answer':'x','confidence':'high','needs_review':False,'sources':[{'document_id':'1','quote':'Одинаковая цитата'}]}
         with self.assertRaises(ValueError): server.validate(data,context)
+
+    def test_shared_quote_requires_document_evidence_and_situation(self):
+        context=[{'document_id':'1','snippet_text':'Ситуация: анкеты уничтожены.'}, {'document_id':'1','snippet_text':'Позиция: нужен акт.'}, {'document_id':'1','snippet_text':'Итог: учебная мера.'}, {'document_id':'2','snippet_text':'Ситуация: документы переданы.'}, {'document_id':'2','snippet_text':'Итог: учебная мера.'}]
+        model={'answer':'Учебный случай','confidence':'high','needs_review':False,'sources':[{'document_id':'1','quote':'Позиция: нужен акт.'},{'document_id':'1','quote':'Итог: учебная мера.'}], 'cases':[]}
+        result=server.validate(model,context)
+        self.assertEqual(result['cases'][0]['situation'],'Ситуация: анкеты уничтожены.')
+        self.assertEqual(result['cases'][0]['outcome'],'Итог: учебная мера.')
+        model['sources'][0]['document_id']='2'
+        with self.assertRaisesRegex(ValueError,'отсутствует в указанном источнике'): server.validate(model,context)
+        model['sources']=[{'document_id':'1','quote':'Итог: учебная мера.'}]
+        with self.assertRaisesRegex(ValueError,'Повторяющаяся цитата'): server.validate(model,context)
+        model['sources']=[{'document_id':'1','quote':'Позиция: нужен выдуманный акт.'}]
+        with self.assertRaisesRegex(ValueError,'отсутствует в указанном источнике'): server.validate(model,context)
     def test_docx_and_empty(self):
         data=io.BytesIO()
         with ZipFile(data,'w') as z:z.writestr('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Учебный текст</w:t></w:r></w:p></w:body></w:document>')
@@ -76,6 +89,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(result['sources']),3)
         context.append({'document_id':'1','snippet_text':'Итог: другая учебная мера.','title':'Учебный','source_type':'иной'})
         self.assertIsNone(server.validate(model,context)['cases'][0]['outcome'])
+
+    def test_model_fields_are_verified_and_unique_labels_recovered(self):
+        for situation,position in (('Бумажные анкеты уничтожены подрядчиком.','Суд указал на недостаточность подтверждений уничтожения.'), ('Сотрудник получил доступ к закрытому архиву.','Суд указал на необходимость разграничения доступа.')):
+            context=[{'document_id':'1','snippet_text':s,'title':'Учебный','source_type':'иной'} for s in ('Ситуация: '+situation, 'Позиция: '+position, 'Итог: учебная мера.')]
+            model={'answer':situation,'confidence':'high','needs_review':False,'sources':[{'document_id':'1','quote':context[0]['snippet_text']}], 'cases':[{'document_id':'1','situation':situation,'position':'2','outcome':None,'quotes':[context[0]['snippet_text']]}]}
+            case=server.validate(model,context)['cases'][0]
+            self.assertEqual(case['position'],context[1]['snippet_text'])
+            self.assertEqual(case['outcome'],context[2]['snippet_text'])
+            self.assertEqual(len(case['sources']),3)
+
+    def test_search_includes_distant_labelled_fields_and_ambiguity(self):
+        doc=server.add_document({'title':'Учебный','text':'Ситуация: анкеты уничтожены.\n\nОбстоятельство: учебное.\n\nПозиция: нужен акт.\n\nИтог: предупреждение.\n\nИтог: иная мера.'})['document_id']
+        rows=server.search('анкеты уничтожены')
+        snippets=[r['snippet_text'] for r in rows if r['document_id']==doc]
+        self.assertIn('Позиция: нужен акт.',snippets)
+        self.assertEqual(sum(s.startswith('Итог:') for s in snippets),2)
+
+    def test_unconfirmed_or_ambiguous_fields_not_shown(self):
+        context=[{'document_id':'1','snippet_text':'Суд рассмотрел учебный случай.'}, {'document_id':'2','snippet_text':'Позиция: чужой документ.'}]
+        model={'answer':'Учебный случай.','confidence':'high','needs_review':False,'sources':[{'document_id':'1','quote':context[0]['snippet_text']}], 'cases':[{'document_id':'1','situation':'Суд рассмотрел учебный случай.','position':'2','outcome':'Выдуманный итог','quotes':[context[0]['snippet_text']]}]}
+        case=server.validate(model,context)['cases'][0]
+        self.assertEqual(case['situation'],context[0]['snippet_text'])
+        self.assertEqual(case['position'],'См. цитаты из документа.')
+        self.assertIsNone(case['outcome'])
+        context.extend([{'document_id':'1','snippet_text':'Позиция: первое.'},{'document_id':'1','snippet_text':'Позиция: второе.'}])
+        self.assertEqual(server.validate(model,context)['cases'][0]['position'],'См. цитаты из документа.')
 
     def test_unconfirmed_quote_retry_remains_strict(self):
         from unittest.mock import patch
